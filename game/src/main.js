@@ -1,846 +1,532 @@
-// main.js — Sundara Wings: an archipelago ring courier. You fly a little
-// cream-and-vermilion taildragger through glowing courier rings strung over
-// islands, a volcano and a lighthouse, grab parachute parcels, dodge storm
-// cells, then bring her home to land on Sundara Strip 36 before the light
-// (and the clock) runs out. Three routes: Dawn Courier, Storm Post and
-// Night Mail. Keyboard and mouse, procedural sound, no assets, no network.
+// Aurora Skimmer — game loop, mission logic and screen flow.
+// Routes: ring run, cargo drops, storm rescue and a crosswind landing.
 
-import { clamp, damp, wrapAngle, makeRng, formatClock, formatInt, fillRoundedPanel, TAU } from "./util.js";
-import { buildWorld, buildRoute, skyPalette, terrainHeightAt, ROUTES, RUNWAY, runwayEnds, WORLD_RADIUS } from "./world.js";
+import { ROUTES, SCORE, routeById } from "./config.js";
+import { buildTargets, cloudField, villageLights, terrainHeightM } from "./world.js";
 import {
-  createProjector, drawSky, drawDistantSilhouettes, drawSea, drawIsland,
-  drawRunway, drawCourierRing, drawParcel, drawCloud, drawStormCell,
-  drawBoat, drawBirdFlock,
-} from "./terrain.js";
-import { drawCourierPlane, drawCockpitFrame } from "./aircraft.js";
-import {
-  drawCompassTape, drawSpeedTape, drawAltitudeTape, drawMissionCard,
-  drawMinimap, drawFlightDeck, drawReticleAndGuide, drawWarningBanner,
-  drawFloatingScore, drawControlsHint,
-} from "./hud.js";
-import {
-  createParticleSystem, spawnContrailPuff, spawnExhaustPuff,
-  spawnRingSparkle, spawnParcelBurst, spawnSeaSpray, spawnTouchdownDust,
-  spawnCelebration, updateParticles, drawParticles,
-} from "./particles.js";
-import {
-  createMission, currentObjective, nextTarget, checkRingPass,
-  checkParcelPickup, awardNearMiss, tickMissionClock, judgeTouchdown,
-  finishWithLanding, missionRating, distanceToTarget,
-} from "./missions.js";
-import { createInput, readFlightControls, wasPressed, endInputFrame, CONTROL_LINES } from "./input.js";
-import {
-  createAudioEngine, startAudio, setMuted, updateEngineSound, playRingChime,
-  playParcelPop, playNearMissWhoosh, playWarningBeep, playThunderRumble,
-  playTouchdownThump, playCrashClatter, playVictoryFanfare, playUiClick,
-} from "./audio.js";
-
-const WIDTH = 1280;
-const HEIGHT = 720;
-const KNOTS_TO_MS = 0.514444;
-const METRES_TO_FEET = 3.28084;
+  createAircraft, stepAircraft, windForRoute, distanceM, FT_PER_M,
+} from "./aircraft.js";
+import { createInput } from "./input.js";
+import { createAudio } from "./audio.js";
+import { drawScene, drawAircraftChase, drawCockpitFrame, drawParticles } from "./render.js";
+import { drawHud, drawMenu, drawDebrief, drawPause } from "./hud.js";
 
 const canvas = document.getElementById("sky-canvas");
 const ctx = canvas.getContext("2d");
-const bootNote = document.getElementById("boot-note");
+const audio = createAudio();
+const clouds = cloudField();
+const lights = villageLights();
 
-const world = buildWorld();
-const particles = createParticleSystem();
-const audio = createAudioEngine();
-const fxRng = makeRng(424242);
-const input = createInput(canvas, () => startAudio(audio));
-
-const game = {
-  mode: "title", // title | flying | paused | finished
-  routeIndex: 0,
-  palette: skyPalette("golden"),
-  mission: null,
-  rings: [],
-  time: 0,
-  cameraMode: "chase", // chase | cockpit
-  popups: [],
-  buttons: [],
-  warning: "",
-  warningColour: "#ff6a55",
-  stormInside: false,
-  nearMissArmed: false,
-  finishSummary: null,
-  hintTimer: 0,
-  shot: null,
+const state = {
+  phase: "menu",
+  selectedRoute: 0,
+  route: ROUTES[0],
+  plane: createAircraft(ROUTES[0].start),
+  targets: buildTargets(ROUTES[0].id),
+  activeIndex: 0,
+  score: 0,
+  combo: 1,
+  bestCombo: 1,
+  comboTimer: 0,
+  elapsed: 0,
+  cameraMode: "chase",
+  particles: [],
+  crates: [],
+  cargoLeft: 0,
+  toast: null,
+  routeCards: [],
+  clouds,
+  lights,
+  landedBonusPaid: false,
+  shotMode: false,
 };
 
-const plane = {
-  x: 0, y: -3900, z: 620,
-  heading: 0.25, pitch: 0.02, roll: 0,
-  speedKnots: 112, throttle: 0.66,
-  verticalSpeed: 0, hull: 100,
-  propPhase: 0, rudder: 0, boost: false,
-  prevX: 0, prevY: 0, prevZ: 620,
-  contrailTimer: 0, exhaustTimer: 0,
-};
+function viewSize() {
+  return { width: canvas.width, height: canvas.height };
+}
 
-function resetPlaneForRoute(route) {
-  // Start airborne south of the strip, already trimmed for the first ring.
-  plane.x = -420;
-  plane.y = -4300;
-  plane.z = 640;
-  plane.heading = 0.18;
-  plane.pitch = 0.02;
-  plane.roll = 0;
-  plane.speedKnots = 108;
-  plane.throttle = 0.64;
-  plane.verticalSpeed = 0;
-  plane.hull = 100;
-  plane.boost = false;
-  plane.prevX = plane.x;
-  plane.prevY = plane.y;
-  plane.prevZ = plane.z;
-  game.palette = skyPalette(route.sky);
+function resizeCanvas() {
+  const ratio = Math.min(1.6, window.devicePixelRatio || 1);
+  canvas.width = Math.round(window.innerWidth * ratio);
+  canvas.height = Math.round(window.innerHeight * ratio);
+}
+window.addEventListener("resize", resizeCanvas);
+resizeCanvas();
+
+function showToast(text, seconds = 2.6) {
+  state.toast = { text, until: state.elapsed + seconds };
 }
 
 function startRoute(index) {
-  game.routeIndex = index;
-  const route = ROUTES[index];
-  game.rings = buildRoute(route, world);
-  game.mission = createMission(route, game.rings);
-  resetPlaneForRoute(route);
-  game.mode = "flying";
-  game.popups = [];
-  game.finishSummary = null;
-  game.hintTimer = 9;
-  game.stormInside = false;
-  addPopup(`${route.name}`, WIDTH / 2, 210, 30, "#ffd166");
-  addPopup(route.blurb, WIDTH / 2, 248, 17, "#f7ecd4");
+  state.selectedRoute = index;
+  state.route = ROUTES[index];
+  state.plane = createAircraft(state.route.start);
+  state.targets = buildTargets(state.route.id);
+  state.activeIndex = 0;
+  state.score = 0;
+  state.combo = 1;
+  state.bestCombo = 1;
+  state.comboTimer = 0;
+  state.elapsed = 0;
+  state.particles = [];
+  state.crates = [];
+  state.cargoLeft = state.route.goal === "cargo" ? state.route.targetCount + 2 : 0;
+  state.landedBonusPaid = false;
+  state.phase = "flying";
+  showToast(`${state.route.title} — ${state.route.briefing}`, 3.6);
+  audio.ensureStarted();
 }
 
-function addPopup(text, x, y, size, colour) {
-  game.popups.push({ text, x, y, size, colour, age: 0, ttl: 2.4 });
-  if (game.popups.length > 7) game.popups.shift();
+function award(points, reason) {
+  const gained = points + (state.combo - 1) * SCORE.comboStep;
+  state.score += gained;
+  state.combo = Math.min(6, state.combo + 1);
+  state.bestCombo = Math.max(state.bestCombo, state.combo);
+  state.comboTimer = 14;
+  showToast(`${reason}  +${gained.toLocaleString("en-US")}`);
+  return gained;
 }
 
-// ------------------------------------------------------------------ physics
-function windVector(route, time) {
-  const from = 2.4 + Math.sin(time * 0.021) * 0.7; // veers slowly
-  const gust = 1 + Math.sin(time * 0.9) * 0.22 + Math.sin(time * 2.7) * 0.1;
-  const knots = route ? route.wind * gust : 2;
-  return {
-    knots,
-    from,
-    vx: -Math.sin(from) * knots * KNOTS_TO_MS,
-    vy: -Math.cos(from) * knots * KNOTS_TO_MS,
-  };
-}
-
-function updateFlight(dt, controls) {
-  const route = game.mission ? game.mission.route : ROUTES[0];
-  const wind = windVector(route, game.time);
-  plane.prevX = plane.x;
-  plane.prevY = plane.y;
-  plane.prevZ = plane.z;
-
-  plane.throttle = clamp(plane.throttle + controls.throttleDelta * dt, 0, 1);
-  plane.boost = controls.boost && plane.throttle > 0.25;
-  const targetSpeed = 52 + plane.throttle * 128 + (plane.boost ? 34 : 0);
-  plane.speedKnots = damp(plane.speedKnots, targetSpeed, 0.55, dt);
-
-  const stalled = plane.speedKnots < 57;
-  const wantedRoll = controls.roll * 0.98;
-  plane.roll = damp(plane.roll, wantedRoll, 3.4, dt);
-  plane.rudder = damp(plane.rudder, controls.roll, 4, dt);
-  let wantedPitch = controls.pitch * 0.4;
-  if (stalled) wantedPitch = -0.34; // the nose drops, as noses do
-  plane.pitch = damp(plane.pitch, wantedPitch, 2.6, dt);
-
-  // Coordinated turn: bank is what turns the plane, faster when slow.
-  const turnRate = Math.tan(clamp(plane.roll, -1.1, 1.1)) * 9.81
-    / Math.max(plane.speedKnots * KNOTS_TO_MS, 18);
-  plane.heading = wrapAngle(plane.heading + clamp(turnRate, -0.85, 0.85) * dt);
-
-  const speedMs = plane.speedKnots * KNOTS_TO_MS;
-  let climb = Math.sin(plane.pitch) * speedMs;
-  if (stalled) climb -= 9;
-  if (plane.speedKnots < 72) climb -= (72 - plane.speedKnots) * 0.14;
-  plane.verticalSpeed = damp(plane.verticalSpeed, climb, 2.2, dt);
-
-  plane.x += (Math.sin(plane.heading) * speedMs + wind.vx) * dt;
-  plane.y += (Math.cos(plane.heading) * speedMs + wind.vy) * dt;
-  plane.z += plane.verticalSpeed * dt;
-  plane.z = Math.min(plane.z, 2600);
-  plane.propPhase += dt * (14 + plane.throttle * 46 + (plane.boost ? 16 : 0));
-
-  // Soft chart edge: a gentle headwind of common sense turns you back.
-  const fromCentre = Math.hypot(plane.x, plane.y);
-  if (fromCentre > WORLD_RADIUS) {
-    const home = Math.atan2(-plane.x, -plane.y);
-    plane.heading = damp(plane.heading, plane.heading + wrapAngle(home - plane.heading), 0.35, dt);
-    game.warning = "EDGE OF THE CHART — TURN BACK";
-    game.warningColour = "#ffd166";
-  }
-
-  emitFlightParticles(dt, wind);
-  return { wind, stalled };
-}
-
-function emitFlightParticles(dt, wind) {
-  plane.contrailTimer -= dt;
-  plane.exhaustTimer -= dt;
-  const backX = -Math.sin(plane.heading);
-  const backY = -Math.cos(plane.heading);
-  const sideX = Math.cos(plane.heading);
-  const sideY = -Math.sin(plane.heading);
-  if (plane.contrailTimer <= 0 && plane.z > 380 && plane.speedKnots > 88) {
-    plane.contrailTimer = 0.045;
-    for (const side of [-1, 1]) {
-      spawnContrailPuff(particles,
-        plane.x + sideX * side * 13 + backX * 4,
-        plane.y + sideY * side * 13 + backY * 4,
-        plane.z - 1.5,
-        backX * 6 + wind.vx, backY * 6 + wind.vy, -0.6);
-    }
-  }
-  if (plane.exhaustTimer <= 0) {
-    plane.exhaustTimer = plane.hull < 45 ? 0.05 : 0.11;
-    spawnExhaustPuff(particles,
-      plane.x + backX * 7, plane.y + backY * 7, plane.z - 1,
-      backX * 16 + wind.vx, backY * 16 + wind.vy, -1.5,
-      plane.hull < 45);
-  }
-  // Sea spray when skimming the waves.
-  if (plane.z < 26 && plane.speedKnots > 70 && fxRng() < 0.5) {
-    spawnSeaSpray(particles, plane.x + backX * 10, plane.y + backY * 10, 3, fxRng);
+function burstAtScreen(x, y, colour, count = 26) {
+  for (let i = 0; i < count; i++) {
+    const angle = (i / count) * Math.PI * 2;
+    const speed = 55 + (i % 5) * 24;
+    state.particles.push({
+      x, y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed - 26,
+      radius: 2.5 + (i % 4),
+      colour,
+      life: 0.9,
+      maxLife: 0.9,
+    });
   }
 }
 
-// ------------------------------------------------------------- world upkeep
-function updateAmbientWorld(dt) {
-  for (const cloud of [...world.clouds, ...world.lowClouds]) {
-    cloud.x += cloud.drift * dt;
-    if (Math.hypot(cloud.x, cloud.y) > WORLD_RADIUS + 600) cloud.x = -cloud.x * 0.92;
+function completeObjective(target, projector) {
+  target.done = true;
+  const p = projector?.project(target.x, target.z, target.altitudeFt || 500);
+  if (p) burstAtScreen(p.x, p.y, "#ffd166");
+  if (target.kind === "ring") {
+    award(SCORE.ring, `RING ${target.id + 1} CLEAN`);
+    audio.chime("ring");
+  } else if (target.kind === "beacon") {
+    award(SCORE.beacon, "RESCUE BEACON REACHED");
+    audio.chime("beacon");
   }
-  for (const boat of world.boats) {
-    boat.x += Math.sin(boat.heading) * boat.speed * dt;
-    boat.y += Math.cos(boat.heading) * boat.speed * dt;
-    if (Math.hypot(boat.x, boat.y) > WORLD_RADIUS) boat.heading += Math.PI;
-  }
-  for (const flock of world.flocks) {
-    flock.x += Math.sin(flock.heading) * 11 * dt;
-    flock.y += Math.cos(flock.heading) * 11 * dt;
-    flock.heading += Math.sin(game.time * 0.13 + flock.seed) * 0.05 * dt;
-    if (Math.hypot(flock.x, flock.y) > WORLD_RADIUS) flock.heading += Math.PI;
-  }
-}
-
-function checkHazards(dt) {
-  const mission = game.mission;
-  const ground = terrainHeightAt(world, plane.x, plane.y);
-  game.warning = "";
-  let warningColour = "#ff6a55";
-
-  // Storm cells: turbulence, hull damage, and a near-miss bonus for
-  // threading the edge without going in.
-  let insideStorm = false;
-  let nearStorm = false;
-  for (const cell of world.storms) {
-    const d = Math.hypot(plane.x - cell.x, plane.y - cell.y);
-    const vertical = Math.abs(plane.z - cell.z);
-    if (d < cell.radius && vertical < 430) insideStorm = true;
-    else if (d < cell.radius * 1.35 && vertical < 430) nearStorm = true;
-  }
-  if (insideStorm) {
-    plane.roll += Math.sin(game.time * 11.3) * 0.55 * dt;
-    plane.pitch += Math.sin(game.time * 9.1 + 2) * 0.3 * dt;
-    plane.hull -= mission.route.stormDamage * dt;
-    game.warning = "⚡ STORM CELL — CLIMB OUT";
-    if (!game.stormInside) playThunderRumble(audio);
-    game.nearMissArmed = false;
-  } else if (nearStorm && !game.nearMissArmed) {
-    game.nearMissArmed = true;
-  } else if (!nearStorm && game.nearMissArmed) {
-    game.nearMissArmed = false;
-    const gained = awardNearMiss(mission);
-    addPopup(`STORM SKIM +${gained}`, WIDTH / 2, 300, 19, "#7fe3ff");
-    playNearMissWhoosh(audio);
-  }
-  game.stormInside = insideStorm;
-
-  if (plane.speedKnots < 57) {
-    game.warning = "STALL — NOSE DOWN, ADD POWER";
-  } else if (plane.z - ground < 85 && plane.verticalSpeed < -4) {
-    game.warning = "⚠ TERRAIN — PULL UP";
-  } else if (plane.hull < 30) {
-    game.warning = "HULL CRITICAL — LAND SOON";
-    warningColour = "#ffd166";
-  }
-  if (game.warning) {
-    game.warningColour = warningColour;
-    playWarningBeep(audio, game.time);
-  }
-
-  // Ground and sea contact ends the flight, one way or the other.
-  const surface = Math.max(ground, 0);
-  if (plane.z <= surface + 4) {
-    plane.z = surface + 4;
-    if (mission.landing) {
-      const verdict = judgeTouchdown(plane);
-      mission.landingQuality = verdict;
-      if (verdict.landed) {
-        game.finishSummary = finishWithLanding(mission, plane.hull);
-        spawnTouchdownDust(particles, plane.x, plane.y, plane.z, fxRng);
-        spawnCelebration(particles, plane.x, plane.y, plane.z + 26, fxRng);
-        playTouchdownThump(audio, verdict.quality < 0.4);
-        playVictoryFanfare(audio);
-      } else {
-        mission.finished = true;
-        mission.outcome = "crashed";
-        game.finishSummary = { reason: verdict.reason };
-        playCrashClatter(audio);
-      }
-    } else {
-      mission.finished = true;
-      mission.outcome = "crashed";
-      game.finishSummary = { reason: ground > 6 ? "terrain" : "sea" };
-      playCrashClatter(audio);
-    }
-    game.mode = "finished";
-  }
-  if (plane.hull <= 0 && !mission.finished) {
-    mission.finished = true;
-    mission.outcome = "hull";
-    game.finishSummary = { reason: "hull" };
-    game.mode = "finished";
-    playCrashClatter(audio);
+  const next = state.targets.findIndex((t) => !t.done);
+  state.activeIndex = next === -1 ? state.targets.length : next;
+  if (next === -1 && state.route.goal !== "landing") {
+    showToast("ALL OBJECTIVES DONE — LAND AT HOME FIELD FOR THE BONUS", 4.5);
   }
 }
 
-function checkObjectives() {
-  const mission = game.mission;
-  const prev = { x: plane.prevX, y: plane.prevY, z: plane.prevZ };
-  const now = { x: plane.x, y: plane.y, z: plane.z };
-  const ringResult = checkRingPass(mission, prev, now);
-  if (ringResult) {
-    spawnRingSparkle(particles, ringResult.ring, fxRng);
-    playRingChime(audio, ringResult.combo);
-    addPopup(
-      `${ringResult.centre ? "DEAD CENTRE" : "RING"} +${formatInt(ringResult.gained)}`,
-      WIDTH / 2, 286, 26, ringResult.centre ? "#8dffb0" : "#ffd166",
-    );
-    if (ringResult.allDone) {
-      addPopup("ALL RINGS — LAND ON STRIP 36", WIDTH / 2, 330, 22, "#8dffb0");
-    }
-  }
-  const parcelResult = checkParcelPickup(mission, plane);
-  if (parcelResult) {
-    spawnParcelBurst(particles, parcelResult.parcel, fxRng);
-    playParcelPop(audio);
-    addPopup(`PARCEL ★ +${formatInt(parcelResult.gained)}`, WIDTH / 2, 322, 21, "#ffb98a");
-  }
-}
-
-// ------------------------------------------------------------------ drawing
-function cameraForPlane() {
-  if (game.cameraMode === "cockpit") {
-    return {
-      x: plane.x, y: plane.y, z: plane.z + 3,
-      heading: plane.heading, pitch: plane.pitch * 0.8, roll: plane.roll * 0.85,
-    };
-  }
-  const back = 118;
-  return {
-    x: plane.x - Math.sin(plane.heading) * back,
-    y: plane.y - Math.cos(plane.heading) * back,
-    z: plane.z + 30,
-    heading: plane.heading, pitch: plane.pitch * 0.55, roll: plane.roll,
-  };
-}
-
-function drawWorld() {
-  const camera = cameraForPlane();
-  const projector = createProjector(camera, WIDTH, HEIGHT);
-  const { horizonY } = projector;
-  const sky = drawSky(ctx, game.palette, camera, WIDTH, HEIGHT, horizonY, game.time);
-  drawDistantSilhouettes(ctx, game.palette, camera, WIDTH, horizonY);
-  drawSea(ctx, game.palette, camera, WIDTH, HEIGHT, horizonY, game.time, sky.sunRel);
-
-  const drawables = [];
-  const add = (x, y, z, draw, margin = 1400) => {
-    const view = projector.project(x, y, z);
-    if (!view) return;
-    if (view.sx < -margin || view.sx > WIDTH + margin || view.sy < -margin || view.sy > HEIGHT + margin) return;
-    drawables.push({ forward: view.forward, view, draw });
-  };
-
-  for (const island of world.islands) {
-    add(island.x, island.y, 0, (view) => drawIsland(ctx, island, view, game.palette, game.time), 1700);
-  }
-  add(RUNWAY.x, RUNWAY.y, RUNWAY.elevation,
-    () => drawRunway(ctx, projector.project, game.palette, game.time,
-      Boolean(game.mission && game.mission.landing)), 1500);
-  for (const boat of world.boats) {
-    add(boat.x, boat.y, 0, (view) => drawBoat(ctx, boat, view, game.time), 300);
-  }
-  game.rings.forEach((ring, i) => {
-    const state = ring.taken ? "taken"
-      : game.mission && i === game.mission.nextIndex && !game.mission.landing ? "next" : "later";
-    if (state === "taken" && game.mode === "title") return;
-    add(ring.x, ring.y, ring.z,
-      (view) => drawCourierRing(ctx, ring, view, camera, game.time, state), 900);
-    if (ring.parcel && !ring.parcel.taken) {
-      add(ring.parcel.x, ring.parcel.y, ring.parcel.z,
-        (view) => drawParcel(ctx, ring.parcel, view, game.time), 400);
-    }
-  });
-  for (const cell of world.storms) {
-    add(cell.x, cell.y, cell.z, (view) => drawStormCell(ctx, cell, view, game.time), 1500);
-  }
-  for (const cloud of [...world.clouds, ...world.lowClouds]) {
-    add(cloud.x, cloud.y, cloud.z, (view) => drawCloud(ctx, cloud, view, game.palette), 1300);
-  }
-  for (const flock of world.flocks) {
-    add(flock.x, flock.y, flock.z, (view) => drawBirdFlock(ctx, flock, view, game.time), 400);
-  }
-
-  drawables.sort((a, b) => b.forward - a.forward);
-  for (const item of drawables) item.draw(item.view);
-
-  drawParticles(ctx, particles, projector.project);
-
-  if (game.cameraMode === "cockpit" && game.mode !== "title") {
-    drawCockpitFrame(ctx, WIDTH, HEIGHT, {
-      speedKnots: plane.speedKnots,
-      altitudeFt: plane.z * METRES_TO_FEET,
-      roll: plane.roll, pitch: plane.pitch, heading: plane.heading,
-    }, game.time);
-  } else {
-    const planeY = HEIGHT * 0.6 - plane.pitch * 60;
-    const planeX = game.mode === "title" ? WIDTH * 0.7 : WIDTH / 2;
-    drawCourierPlane(ctx, planeX, planeY, game.mode === "title" ? 420 : 452, {
-      roll: plane.roll,
-      pitch: plane.pitch,
-      rudder: plane.rudder,
-      propPhase: plane.propPhase,
-      boost: plane.boost,
-      damage: clamp(1 - plane.hull / 100, 0, 1),
-    }, game.time);
-  }
-  return camera;
-}
-
-function drawHud() {
-  const mission = game.mission;
-  if (!mission) return;
-  drawCompassTape(ctx, WIDTH, plane.heading);
-  drawSpeedTape(ctx, HEIGHT, plane.speedKnots);
-  drawAltitudeTape(ctx, WIDTH, HEIGHT, plane.z * METRES_TO_FEET, plane.verticalSpeed * METRES_TO_FEET * 60);
-  drawMissionCard(ctx, {
-    routeName: mission.route.name,
-    objective: currentObjective(mission),
-    ringsDone: mission.rings.filter((r) => r.taken).length,
-    ringsTotal: mission.rings.length,
-    landing: mission.landing,
-    score: mission.score,
-    combo: mission.combo,
-    timeLeft: mission.timeLeft,
-    parcelsDone: mission.parcelsDone,
-    parcelsTotal: mission.parcelsTotal,
-    time: game.time,
-  });
-  drawMinimap(ctx, WIDTH, HEIGHT, world, plane, game.rings, mission.nextIndex);
-  const wind = windVector(mission.route, game.time);
-  drawFlightDeck(ctx, HEIGHT, {
-    roll: plane.roll, pitch: plane.pitch,
-    throttle: plane.throttle, hull: plane.hull,
-    windKnots: wind.knots, windFrom: wind.from,
-  });
-  const target = nextTarget(mission);
-  drawReticleAndGuide(ctx, WIDTH, HEIGHT, {
-    bearing: Math.atan2(target.x - plane.x, target.y - plane.y),
-    heading: plane.heading,
-    distance: distanceToTarget(mission, plane),
-    landing: target.landing,
-    climbHint: clamp((target.z - plane.z) / 420, -1, 1),
-  });
-  drawWarningBanner(ctx, WIDTH, game.warning, game.warningColour, game.time);
-  drawFloatingScore(ctx, game.popups);
-  if (game.hintTimer > 0 && game.mode === "flying") {
-    drawControlsHint(ctx, WIDTH, HEIGHT, CONTROL_LINES);
-  }
-}
-
-// ------------------------------------------------------------------- screens
-function panelTitle(text, x, y, size, colour = "#ffd166") {
-  ctx.font = `800 ${size}px "Segoe UI", "Trebuchet MS", sans-serif`;
-  ctx.textAlign = "left";
-  ctx.textBaseline = "middle";
-  ctx.fillStyle = "rgba(30,20,10,0.45)";
-  ctx.fillText(text, x + 3, y + 3);
-  ctx.fillStyle = colour;
-  ctx.fillText(text, x, y);
-}
-
-function bodyText(text, x, y, size, colour = "#f7ecd4", align = "left", weight = 600) {
-  ctx.font = `${weight} ${size}px "Segoe UI", "Trebuchet MS", sans-serif`;
-  ctx.textAlign = align;
-  ctx.textBaseline = "middle";
-  ctx.fillStyle = colour;
-  ctx.fillText(text, x, y);
-}
-
-function drawButton(id, x, y, w, h, title, subtitle, selected) {
-  const hover = input.mouse.inside
-    && input.mouse.x >= x && input.mouse.x <= x + w
-    && input.mouse.y >= y && input.mouse.y <= y + h;
-  fillRoundedPanel(ctx, x, y, w, h, 13,
-    selected ? "rgba(122,72,20,0.88)" : hover ? "rgba(38,48,74,0.9)" : "rgba(16,22,38,0.78)",
-    selected || hover ? "#ffd166" : "rgba(255,180,84,0.45)");
-  bodyText(title, x + 18, y + (subtitle ? 24 : h / 2), 18, "#ffffff");
-  if (subtitle) bodyText(subtitle, x + 18, y + 48, 13.5, "#e8d9ba", "left", 500);
-  game.buttons.push({ id, x, y, w, h });
-  return hover;
-}
-
-function drawTitleScreen() {
-  game.buttons = [];
-  // A soft vignette keeps the menu readable over bright water.
-  const shade = ctx.createLinearGradient(0, 0, WIDTH * 0.72, 0);
-  shade.addColorStop(0, "rgba(12,16,30,0.62)");
-  shade.addColorStop(1, "rgba(12,16,30,0)");
-  ctx.fillStyle = shade;
-  ctx.fillRect(0, 0, WIDTH, HEIGHT);
-
-  panelTitle("SUNDARA WINGS", 54, 86, 64);
-  bodyText("Archipelago ring courier · golden hour mail run", 58, 132, 19, "#ffe9bd");
-  bodyText("Thread the glowing rings, grab the parachute parcels,", 58, 168, 16, "#f7ecd4", "left", 500);
-  bodyText("skirt the storm cells — then land her on Strip 36.", 58, 192, 16, "#f7ecd4", "left", 500);
-
-  ROUTES.forEach((route, i) => {
-    drawButton(`route-${i}`, 54, 232 + i * 86, 472, 72,
-      `${i + 1}. ${route.name.split("· ")[1]} — ${route.rings} rings · ${formatClock(route.timeLimit)}`,
-      route.blurb, game.routeIndex === i);
-  });
-  drawButton("start", 54, 500, 472, 58, "✈  TAKE OFF  (Enter)", null, true);
-  bodyText("A/D bank · W/S climb & descend · Shift/Ctrl throttle · Space boost", 58, 592, 14.5, "#e8d9ba", "left", 500);
-  bodyText("Hold the mouse to steer · C camera · P pause · M mute", 58, 618, 14.5, "#e8d9ba", "left", 500);
-  bodyText("Best flown with sound on. The little plane is forgiving; the clock is not.", 58, 652, 13.5, "#cdbb96", "left", 500);
-}
-
-function drawPauseScreen() {
-  game.buttons = [];
-  ctx.fillStyle = "rgba(10,14,26,0.55)";
-  ctx.fillRect(0, 0, WIDTH, HEIGHT);
-  fillRoundedPanel(ctx, WIDTH / 2 - 260, HEIGHT / 2 - 190, 520, 380, 18,
-    "rgba(16,22,38,0.92)", "rgba(255,180,84,0.6)");
-  panelTitle("PAUSED", WIDTH / 2 - 74, HEIGHT / 2 - 128, 40);
-  bodyText("The mail can wait a moment.", WIDTH / 2, HEIGHT / 2 - 82, 16, "#e8d9ba", "center", 500);
-  CONTROL_LINES.forEach((line, i) => {
-    bodyText(line, WIDTH / 2, HEIGHT / 2 - 38 + i * 26, 15, "#f7ecd4", "center", 500);
-  });
-  drawButton("resume", WIDTH / 2 - 170, HEIGHT / 2 + 52, 340, 52, "▶  RESUME  (P)", null, true);
-  drawButton("restart", WIDTH / 2 - 170, HEIGHT / 2 + 116, 340, 52, "↺  RESTART ROUTE  (R)", null, false);
-}
-
-function drawFinishedScreen() {
-  game.buttons = [];
-  const mission = game.mission;
-  const landed = mission.outcome === "landed";
-  ctx.fillStyle = "rgba(10,14,26,0.42)";
-  ctx.fillRect(0, 0, WIDTH, HEIGHT);
-  const x = WIDTH / 2 - 300;
-  const y = 92;
-  const w = 600;
-  const h = 520;
-  fillRoundedPanel(ctx, x, y, w, h, 20, "rgba(16,22,38,0.93)", landed ? "#8dffb0" : "#ff6a55");
-  const headlines = {
-    landed: "MAIL DELIVERED!",
-    crashed: "DOWN IN THE ARCHIPELAGO",
-    timeout: "OUT OF LIGHT",
-    hull: "THE HULL GAVE UP",
-  };
-  panelTitle(headlines[mission.outcome] || "FLIGHT OVER", x + 36, y + 52, 36, landed ? "#8dffb0" : "#ff9a8a");
-  const reasons = {
-    "off-strip": "You touched down beside the strip. The goats were impressed; the postmaster was not.",
-    sideways: "You arrived across the runway instead of along it.",
-    "too-hard": "Too fast, too steep — the little plane folded a gear leg.",
-    terrain: "The island rose to meet you.",
-    sea: "A very wet landing, even by archipelago standards.",
-    hull: "Storm damage finally shook something important loose.",
-  };
-  if (!landed && game.finishSummary && reasons[game.finishSummary.reason]) {
-    bodyText(reasons[game.finishSummary.reason], x + 36, y + 92, 14.5, "#e8d9ba", "left", 500);
-  }
-  const rating = missionRating(mission, plane.hull);
-  if (landed) {
-    let stars = "";
-    for (let i = 0; i < 3; i += 1) stars += i < rating.stars ? "★" : "☆";
-    bodyText(stars, x + 36, y + 104, 40, "#ffd166");
-    bodyText(`Rank: ${rating.title}`, x + 190, y + 106, 19, "#ffffff");
-  }
-  const rows = [
-    ["Rings threaded", `${mission.rings.filter((r) => r.taken).length} / ${mission.rings.length}`],
-    ["Parcels collected", `${mission.parcelsDone} / ${mission.parcelsTotal}`],
-    ["Storm skims", String(mission.nearMisses)],
-    ["Best combo", `×${mission.bestCombo}`],
-    ["Flight time", formatClock(mission.elapsed)],
-    ["Hull remaining", `${Math.max(0, Math.round(plane.hull))}%`],
-  ];
-  if (landed && game.finishSummary) {
-    rows.push(["Landing points", formatInt(game.finishSummary.landingPoints)]);
-    rows.push(["Hull bonus", formatInt(game.finishSummary.hullBonus)]);
-    rows.push(["Time bonus", formatInt(game.finishSummary.timeBonus)]);
-  }
-  rows.forEach(([name, value], i) => {
-    const ry = y + 152 + i * 30;
-    bodyText(name, x + 36, ry, 15.5, "#cdbb96", "left", 500);
-    bodyText(value, x + w - 36, ry, 16, "#ffffff", "right");
-  });
-  const scoreY = y + 152 + rows.length * 30 + 16;
-  bodyText("FINAL SCORE", x + 36, scoreY, 15, "#ffb454");
-  bodyText(formatInt(mission.score), x + w - 36, scoreY, 30, "#ffd166", "right");
-  drawButton("again", x + 36, y + h - 78, 252, 54, "↺  FLY AGAIN  (R)", null, true);
-  drawButton("title", x + w - 288, y + h - 78, 252, 54, "⌂  ROUTES  (Esc)", null, false);
-}
-
-// ------------------------------------------------------------- title autopilot
-function updateTitleAutopilot(dt) {
-  // A lazy scenic circuit so the title screen is a living postcard:
-  // around the lighthouse, past the volcano, home over the terraces.
-  const t = game.time * 0.045;
-  const cx = Math.sin(t) * 2600;
-  const cy = 700 + Math.cos(t * 0.83) * 2400;
-  const nextT = t + 0.02;
-  const nx = Math.sin(nextT) * 2600;
-  const ny = 700 + Math.cos(nextT * 0.83) * 2400;
-  const wantedHeading = Math.atan2(nx - cx, ny - cy);
-  plane.roll = damp(plane.roll, clamp(wrapAngle(wantedHeading - plane.heading) * 1.6, -0.62, 0.62), 1.6, dt);
-  plane.heading = damp(plane.heading, plane.heading + wrapAngle(wantedHeading - plane.heading), 0.9, dt);
-  plane.x = cx;
-  plane.y = cy;
-  plane.z = 690 + Math.sin(game.time * 0.21) * 130;
-  plane.pitch = Math.cos(game.time * 0.21) * 0.05;
-  plane.speedKnots = 116;
-  plane.throttle = 0.68;
-  plane.propPhase += dt * 44;
-  plane.rudder = plane.roll;
-  emitFlightParticles(dt, { vx: 0, vy: 0 });
-}
-
-// -------------------------------------------------------------------- input
-function handleUiInput() {
-  for (const click of input.clicks) {
-    const button = game.buttons.find((b) =>
-      click.x >= b.x && click.x <= b.x + b.w && click.y >= b.y && click.y <= b.y + b.h);
-    if (!button) continue;
-    playUiClick(audio);
-    if (button.id.startsWith("route-")) {
-      game.routeIndex = Number(button.id.split("-")[1]);
-      game.palette = skyPalette(ROUTES[game.routeIndex].sky);
-      game.rings = buildRoute(ROUTES[game.routeIndex], world);
-    } else if (button.id === "start") startRoute(game.routeIndex);
-    else if (button.id === "resume") game.mode = "flying";
-    else if (button.id === "restart" || button.id === "again") startRoute(game.routeIndex);
-    else if (button.id === "title") toTitle();
-  }
-  if (game.mode === "title") {
-    if (wasPressed(input, "Digit1")) selectRoute(0);
-    if (wasPressed(input, "Digit2")) selectRoute(1);
-    if (wasPressed(input, "Digit3")) selectRoute(2);
-    if (wasPressed(input, "Enter")) startRoute(game.routeIndex);
-  } else if (game.mode === "flying") {
-    if (wasPressed(input, "KeyP") || wasPressed(input, "Escape")) game.mode = "paused";
-    if (wasPressed(input, "KeyR")) startRoute(game.routeIndex);
-    if (wasPressed(input, "KeyC")) {
-      game.cameraMode = game.cameraMode === "chase" ? "cockpit" : "chase";
-      addPopup(game.cameraMode === "cockpit" ? "COCKPIT CAMERA" : "CHASE CAMERA", WIDTH / 2, 250, 18, "#7fe3ff");
-    }
-  } else if (game.mode === "paused") {
-    if (wasPressed(input, "KeyP") || wasPressed(input, "Escape") || wasPressed(input, "Enter")) game.mode = "flying";
-    if (wasPressed(input, "KeyR")) startRoute(game.routeIndex);
-  } else if (game.mode === "finished") {
-    if (wasPressed(input, "KeyR") || wasPressed(input, "Enter")) startRoute(game.routeIndex);
-    if (wasPressed(input, "Escape")) toTitle();
-  }
-  if (wasPressed(input, "KeyM")) {
-    setMuted(audio, !audio.muted);
-    addPopup(audio.muted ? "SOUND OFF" : "SOUND ON", WIDTH / 2, 250, 18, "#7fe3ff");
-  }
-}
-
-function selectRoute(index) {
-  game.routeIndex = index;
-  game.palette = skyPalette(ROUTES[index].sky);
-  game.rings = buildRoute(ROUTES[index], world);
-  playUiClick(audio);
-}
-
-function toTitle() {
-  game.mode = "title";
-  game.mission = null;
-  game.palette = skyPalette(ROUTES[game.routeIndex].sky);
-  game.rings = buildRoute(ROUTES[game.routeIndex], world);
-  plane.hull = 100;
-  game.cameraMode = "chase";
-}
-
-// ------------------------------------------------------- screenshot scenes
-// ?shot=1..4 freezes a composed, honest moment of the real game so the
-// entry screenshots are renders of this exact code, never mock-ups.
-function setupShotScene(shot) {
-  game.shot = shot;
-  game.time = 14.25;
-  if (shot === 4) {
-    game.routeIndex = 0;
-    toTitle();
-    game.time = 14.25;
-    updateTitleAutopilot(0.016);
-    // Park the postcard circuit at its prettiest heading: lighthouse ahead.
-    plane.x = 1750; plane.y = 250; plane.z = 720;
-    plane.heading = 0.62; plane.roll = -0.34; plane.pitch = 0.03;
-    plane.rudder = -0.4;
+function dropCargo() {
+  if (state.phase !== "flying" || state.route.goal !== "cargo") return;
+  if (state.cargoLeft <= 0) {
+    showToast("NO CRATES LEFT — LAND AND RELOAD");
     return;
   }
-  if (shot === 1) {
-    startRoute(0);
-    const ring = game.rings[2];
-    game.mission.nextIndex = 2;
-    game.rings[0].taken = true;
-    game.rings[1].taken = true;
-    game.mission.score = 1750;
-    game.mission.combo = 3;
-    game.mission.timeLeft = 241;
-    game.mission.parcelsDone = 1;
-    // Offset to port so the live ring sits clear of the nose, upper right.
-    plane.x = ring.x - Math.sin(ring.heading) * 920 - Math.cos(ring.heading) * 300;
-    plane.y = ring.y - Math.cos(ring.heading) * 920 + Math.sin(ring.heading) * 300;
-    plane.z = ring.z + 110;
-    plane.heading = Math.atan2(ring.x - plane.x, ring.y - plane.y) - 0.34;
-    plane.roll = -0.2;
-    plane.pitch = 0.02;
-    plane.speedKnots = 124;
-    plane.throttle = 0.72;
-    plane.hull = 96;
-    game.popups = [{ text: "RING +750", x: WIDTH / 2, y: 238, size: 26, colour: "#ffd166", age: 0.4, ttl: 2.4 }];
-  } else if (shot === 2) {
-    startRoute(0);
-    game.rings.forEach((ring) => { ring.taken = true; });
-    game.mission.nextIndex = game.rings.length;
-    game.mission.landing = true;
-    game.mission.score = 6420;
-    game.mission.combo = 5;
-    game.mission.timeLeft = 96;
-    game.mission.parcelsDone = 2;
-    const ends = runwayEnds();
-    plane.x = ends.threshold.x - ends.dx * 540;
-    plane.y = ends.threshold.y - ends.dy * 540;
-    plane.z = 128;
-    plane.heading = RUNWAY.heading + 0.03;
-    plane.roll = 0.06;
-    plane.pitch = -0.045;
-    plane.verticalSpeed = -3.2;
-    plane.speedKnots = 86;
-    plane.throttle = 0.34;
-    plane.hull = 88;
-    game.cameraMode = "cockpit";
-  } else if (shot === 3) {
-    startRoute(1);
-    const ring = game.rings[5];
-    game.mission.nextIndex = 5;
-    game.rings.forEach((r, i) => { r.taken = i < 5; });
-    game.mission.score = 4380;
-    game.mission.combo = 4;
-    game.mission.timeLeft = 218;
-    game.mission.parcelsDone = 2;
-    plane.x = ring.x - Math.sin(ring.heading) * 980 - Math.cos(ring.heading) * 260;
-    plane.y = ring.y - Math.cos(ring.heading) * 980 + Math.sin(ring.heading) * 260;
-    plane.z = ring.z + 170;
-    plane.heading = Math.atan2(ring.x - plane.x, ring.y - plane.y) - 0.3;
-    plane.roll = 0.3;
-    plane.pitch = 0.02;
-    plane.speedKnots = 138;
-    plane.throttle = 0.8;
-    plane.hull = 74;
-    // A storm cell brooding off the starboard wing.
-    world.storms[0].x = plane.x + Math.cos(plane.heading) * 2500 + Math.sin(plane.heading) * 3400;
-    world.storms[0].y = plane.y - Math.sin(plane.heading) * 2500 + Math.cos(plane.heading) * 3400;
-    world.storms[0].z = plane.z + 120;
-  }
-  plane.propPhase = 0.7;
-  plane.rudder = plane.roll;
-  game.hintTimer = 0;
-  if (shot !== 1) game.popups = [];
-  // Keep the composed frame clear of a cloud parked on the lens; distant
-  // clouds stay, only the ones crowding the camera drift away.
-  for (const cloud of [...world.clouds, ...world.lowClouds]) {
-    if (Math.hypot(cloud.x - plane.x, cloud.y - plane.y) < 1900) {
-      cloud.x += Math.sin(plane.heading + 2.2) * 3400;
-      cloud.y += Math.cos(plane.heading + 2.2) * 3400;
+  state.cargoLeft -= 1;
+  state.crates.push({
+    x: state.plane.x,
+    z: state.plane.z,
+    altitudeFt: state.plane.altitudeFt - 30,
+    vx: Math.sin((state.plane.headingDeg * Math.PI) / 180) * state.plane.speedKnots * 0.42,
+    vz: Math.cos((state.plane.headingDeg * Math.PI) / 180) * state.plane.speedKnots * 0.42,
+    fallFpm: 0,
+    landed: false,
+  });
+  showToast(`CRATE AWAY — ${state.cargoLeft} LEFT`, 1.6);
+}
+
+function updateCrates(dt, projector) {
+  for (const crate of state.crates) {
+    if (crate.landed) continue;
+    crate.fallFpm = Math.min(2100, crate.fallFpm + dt * 2600);
+    crate.altitudeFt -= (crate.fallFpm / 60) * dt;
+    crate.x += crate.vx * dt;
+    crate.z += crate.vz * dt;
+    crate.vx *= 1 - dt * 0.55;
+    crate.vz *= 1 - dt * 0.55;
+    const groundFt = Math.max(0, terrainHeightM(crate.x, crate.z)) * FT_PER_M;
+    if (crate.altitudeFt <= groundFt + 12) {
+      crate.altitudeFt = groundFt + 12;
+      crate.landed = true;
+      const target = state.targets[state.activeIndex];
+      if (target && target.kind === "cargo") {
+        const dist = distanceM(crate, target);
+        if (dist <= target.radiusM * 0.62) {
+          target.done = true;
+          award(SCORE.cargoDirectHit, "DIRECT HIT ON THE BEACON");
+          audio.chime("cargo");
+          const p = projector?.project(crate.x, crate.z, crate.altitudeFt);
+          if (p) burstAtScreen(p.x, p.y, "#7bf1a8");
+          const next = state.targets.findIndex((t) => !t.done);
+          state.activeIndex = next === -1 ? state.targets.length : next;
+          if (next === -1) showToast("ALL CRATES DELIVERED — LAND AT HOME FIELD", 4.5);
+        } else if (dist <= target.radiusM * 1.5) {
+          award(SCORE.cargoNearMiss, "NEAR MISS — SUPPLIES RECOVERED");
+          audio.chime("cargo");
+        } else {
+          state.combo = 1;
+          showToast("CRATE LOST IN THE SCRUB — LINE UP LOWER AND SLOWER", 3);
+          audio.chime("warning");
+        }
+      }
     }
   }
-  // Pre-roll a contrail so the frozen frame still shows motion.
-  for (let i = 0; i < 46; i += 1) {
-    const back = i * 13;
+}
+
+function finishSortie(won, reason) {
+  if (state.phase !== "flying") return;
+  if (won && !state.landedBonusPaid) {
+    state.landedBonusPaid = true;
+    const timeBonus = Math.max(0, Math.round((state.route.parSeconds - state.elapsed) * 8));
+    state.score += SCORE.landingBase + timeBonus +
+      Math.round(state.plane.fuel * SCORE.fuelBonusPerUnit) +
+      Math.round(state.plane.hull * SCORE.hullBonusPerPoint);
+  }
+  state.phase = won ? "complete" : "down";
+  showToast(reason, 5);
+  audio.chime(won ? "landing" : "crash");
+}
+
+function handleFlightEvents(events) {
+  for (const event of events) {
+    if (event.type === "crash") {
+      state.combo = 1;
+      showToast(event.onRunway
+        ? "HARD ARRIVAL — GEAR, FLAPS AND A GENTLE FLARE NEXT TIME"
+        : "TERRAIN STRIKE — HULL DAMAGED", 3.4);
+      audio.chime("crash");
+      if (state.plane.hull <= 0) finishSortie(false, "THE SKIMMER IS DOWN");
+    }
+    if (event.type === "touchdown") {
+      const objectivesDone = state.targets.every((t) => t.done) || state.route.goal === "landing";
+      if (objectivesDone && state.plane.speedKnots < 30) {
+        finishSortie(true, event.smooth ? "GREASED IT ON" : "DOWN AND ROLLING");
+      } else if (!objectivesDone) {
+        showToast("TOUCHDOWN — OBJECTIVES REMAIN, CLIMB AWAY OR ROLL OUT", 3);
+      }
+    }
+    if (event.type === "fuel-empty") {
+      showToast("TANKS DRY — GLIDE FOR HOME FIELD", 4);
+      audio.chime("warning");
+    }
+  }
+}
+
+function checkObjectives(projector) {
+  const target = state.targets[state.activeIndex];
+  if (!target || target.done) return;
+  const horizontal = distanceM(state.plane, target);
+  if (target.kind === "ring") {
+    const altGap = Math.abs(state.plane.altitudeFt - target.altitudeFt);
+    if (horizontal < target.radiusM && altGap < 300) completeObjective(target, projector);
+  } else if (target.kind === "beacon") {
+    if (horizontal < target.radiusM) completeObjective(target, projector);
+  }
+}
+
+function updateFlight(dt, projector) {
+  state.elapsed += dt;
+  if (state.comboTimer > 0) {
+    state.comboTimer -= dt;
+    if (state.comboTimer <= 0) state.combo = 1;
+  }
+  const controls = input.readControls();
+  const wind = windForRoute(state.route, state.elapsed);
+  const events = [];
+  stepAircraft(state.plane, controls, wind, dt, events);
+  handleFlightEvents(events);
+  checkObjectives(projector);
+  updateCrates(dt, projector);
+
+  if (state.plane.grounded && state.plane.speedKnots < 9) {
+    const objectivesDone = state.targets.every((t) => t.done) || state.route.goal === "landing";
+    if (objectivesDone) finishSortie(true, "HOME FIELD — SORTIE COMPLETE");
+    else if (state.plane.fuel <= 0) finishSortie(false, "STRANDED WITH DRY TANKS");
+  }
+  if (state.plane.hull <= 0) finishSortie(false, "THE SKIMMER IS DOWN");
+
+  // Wingtip contrails at speed, exhaust shimmer on boost.
+  const view = viewSize();
+  if (state.plane.speedKnots > 96 && state.cameraMode === "chase") {
     for (const side of [-1, 1]) {
-      spawnContrailPuff(particles,
-        plane.x - Math.sin(plane.heading) * back + Math.cos(plane.heading) * side * 13,
-        plane.y - Math.cos(plane.heading) * back - Math.sin(plane.heading) * side * 13,
-        plane.z - 1.5 - i * 0.14, 0, 0, 0);
-      const puff = particles.list[particles.list.length - 1];
-      puff.life = i * 0.05;
-      puff.size = 3.2 + i * 0.36;
+      state.particles.push({
+        x: view.width / 2 + side * view.width * 0.235,
+        y: view.height * 0.7,
+        vx: side * 14,
+        vy: 46,
+        radius: state.plane.boosting ? 5 : 3.4,
+        colour: state.plane.boosting ? "#ffb37d" : "#eaf4fa",
+        life: 0.75,
+        maxLife: 0.75,
+      });
     }
+  }
+  audio.updateFlightSound(state.plane.throttle, state.plane.speedKnots, true);
+}
+
+function updateParticles(dt) {
+  for (const particle of state.particles) {
+    particle.x += (particle.vx ?? 0) * dt;
+    particle.y += (particle.vy ?? 0) * dt;
+    particle.vy = (particle.vy ?? 0) + 60 * dt;
+    particle.life -= dt;
+  }
+  state.particles = state.particles.filter((p) => p.life > 0);
+}
+
+function drawCrates(projector) {
+  for (const crate of state.crates) {
+    const p = projector.project(crate.x, crate.z, crate.altitudeFt);
+    if (!p) continue;
+    const s = Math.max(5, 15 * p.scale);
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    if (!crate.landed) {
+      ctx.strokeStyle = "rgba(244,248,251,0.9)";
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(0, -s * 1.25, s * 0.95, Math.PI, 0);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(-s * 0.95, -s * 1.25);
+      ctx.lineTo(-s * 0.4, -s * 0.45);
+      ctx.moveTo(s * 0.95, -s * 1.25);
+      ctx.lineTo(s * 0.4, -s * 0.45);
+      ctx.stroke();
+    }
+    ctx.fillStyle = "#b07a3f";
+    ctx.fillRect(-s * 0.55, -s * 0.5, s * 1.1, s);
+    ctx.strokeStyle = "#6e4a22";
+    ctx.lineWidth = Math.max(1, s * 0.09);
+    ctx.strokeRect(-s * 0.55, -s * 0.5, s * 1.1, s);
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.55, -s * 0.5);
+    ctx.lineTo(s * 0.55, s * 0.5);
+    ctx.moveTo(s * 0.55, -s * 0.5);
+    ctx.lineTo(-s * 0.55, s * 0.5);
+    ctx.stroke();
+    ctx.restore();
   }
 }
 
-// --------------------------------------------------------------------- loop
-let lastTimestamp = null;
-
-function frame(timestamp) {
-  requestAnimationFrame(frame);
-  if (lastTimestamp === null) lastTimestamp = timestamp;
-  let dt = Math.min((timestamp - lastTimestamp) / 1000, 0.05);
-  lastTimestamp = timestamp;
-  if (game.shot) dt = 0; // frozen composition for screenshots
-
-  if (dt > 0) {
-    game.time += dt;
-    handleUiInput();
-    updateAmbientWorld(dt);
-    if (game.mode === "title") {
-      updateTitleAutopilot(dt);
-    } else if (game.mode === "flying") {
-      const controls = readFlightControls(input, WIDTH, HEIGHT);
-      updateFlight(dt, controls);
-      tickMissionClock(game.mission, dt);
-      checkObjectives();
-      checkHazards(dt);
-      if (game.mission.finished && game.mode === "flying") game.mode = "finished";
-      game.hintTimer = Math.max(0, game.hintTimer - dt);
+function onAction(action, detail) {
+  audio.ensureStarted();
+  if (action.startsWith("route-")) {
+    const index = Number(action.slice(6));
+    if (state.phase === "menu") {
+      state.selectedRoute = index;
+      state.route = ROUTES[index];
+      state.plane = createAircraft(state.route.start);
+      state.targets = buildTargets(state.route.id);
+    } else {
+      startRoute(index);
     }
-    const wind = game.mission ? windVector(game.mission.route, game.time) : { vx: 0, vy: 0 };
-    updateParticles(particles, dt, wind.vx, wind.vy);
-    for (const popup of game.popups) popup.age += dt;
-    game.popups = game.popups.filter((popup) => popup.age < popup.ttl);
-    updateEngineSound(audio, plane.throttle, plane.speedKnots, plane.boost,
-      game.mode === "flying" || game.mode === "title");
-    endInputFrame(input);
+    return;
   }
-
-  drawWorld();
-  if (game.mode === "title") {
-    drawTitleScreen();
-    drawFloatingScore(ctx, game.popups);
-  } else {
-    drawHud();
-    if (game.mode === "paused") drawPauseScreen();
-    if (game.mode === "finished") drawFinishedScreen();
+  if (action === "click" && state.phase === "menu") {
+    const view = viewSize();
+    const px = detail.x * view.width;
+    const py = detail.y * view.height;
+    const card = state.routeCards.find(
+      (c) => px >= c.x && px <= c.x + c.w && py >= c.y && py <= c.y + c.h,
+    );
+    if (card) {
+      if (state.selectedRoute === card.index) startRoute(card.index);
+      else {
+        state.selectedRoute = card.index;
+        state.route = ROUTES[card.index];
+        state.plane = createAircraft(state.route.start);
+        state.targets = buildTargets(state.route.id);
+      }
+    }
+    return;
+  }
+  switch (action) {
+    case "confirm":
+      if (state.phase === "menu" || state.phase === "complete" || state.phase === "down") {
+        startRoute(state.selectedRoute);
+      }
+      break;
+    case "menu":
+      state.phase = "menu";
+      state.route = ROUTES[state.selectedRoute];
+      state.plane = createAircraft(state.route.start);
+      state.targets = buildTargets(state.route.id);
+      state.activeIndex = 0;
+      break;
+    case "pause":
+      if (state.phase === "flying") state.phase = "paused";
+      else if (state.phase === "paused") state.phase = "flying";
+      break;
+    case "restart":
+      if (state.phase !== "menu") startRoute(state.selectedRoute);
+      break;
+    case "mute":
+      showToast(audio.toggleMute() ? "SOUND OFF" : "SOUND ON", 1.4);
+      break;
+    case "toggle-camera":
+      state.cameraMode = state.cameraMode === "chase" ? "cockpit" : "chase";
+      showToast(state.cameraMode === "cockpit" ? "COCKPIT CAMERA" : "CHASE CAMERA", 1.4);
+      break;
+    case "toggle-gear":
+      if (state.phase === "flying") {
+        state.plane.gearDown = !state.plane.gearDown;
+        showToast(state.plane.gearDown ? "GEAR DOWN — THREE GREENS" : "GEAR UP", 1.6);
+      }
+      break;
+    case "cycle-flaps":
+      if (state.phase === "flying") {
+        state.plane.flaps = (state.plane.flaps + 1) % 3;
+        showToast(`FLAPS ${["UP", "TAKEOFF", "LANDING"][state.plane.flaps]}`, 1.6);
+      }
+      break;
+    case "drop-cargo":
+      dropCargo();
+      break;
+    default:
+      break;
   }
 }
 
-// --------------------------------------------------------------------- boot
+const input = createInput(canvas, onAction);
+
+function poseForScreenshot(shot) {
+  state.shotMode = true;
+  const poses = {
+    1: () => {
+      startRoute(0);
+      Object.assign(state.plane, {
+        x: -820, z: 1720, altitudeFt: 1500, headingDeg: 335, speedKnots: 128,
+        throttle: 0.78, pitchDeg: 6, rollDeg: -19, verticalFpm: 640, fuel: 86, hull: 100,
+      });
+      state.targets[0].done = true;
+      state.targets[1].done = true;
+      state.activeIndex = 2;
+      state.score = 3650;
+      state.combo = 3;
+      state.bestCombo = 3;
+      state.elapsed = 62;
+      showToast("RING 2 CLEAN  +1,350", 99);
+    },
+    2: () => {
+      startRoute(3);
+      Object.assign(state.plane, {
+        x: 26, z: -860, altitudeFt: 385, headingDeg: 2, speedKnots: 82,
+        throttle: 0.44, pitchDeg: -4, rollDeg: 5, verticalFpm: -520,
+        fuel: 71, hull: 100, gearDown: true, flaps: 2,
+      });
+      state.cameraMode = "cockpit";
+      state.score = 0;
+      state.elapsed = 74;
+      state.toast = null;
+    },
+    3: () => {
+      startRoute(1);
+      Object.assign(state.plane, {
+        x: -1050, z: 1720, altitudeFt: 1180, headingDeg: 332, speedKnots: 102,
+        throttle: 0.66, pitchDeg: 3, rollDeg: 23, verticalFpm: 180, fuel: 79, hull: 94,
+      });
+      state.targets[0].done = true;
+      state.activeIndex = 1;
+      state.cargoLeft = 5;
+      state.crates = [{
+        x: -1290, z: 2190, altitudeFt: 800, vx: 0, vz: 0, fallFpm: 900, landed: false,
+      }];
+      state.score = 1750;
+      state.combo = 2;
+      state.elapsed = 96;
+      showToast("CRATE AWAY — DROP ZONE AHEAD", 99);
+    },
+    4: () => {
+      startRoute(2);
+      Object.assign(state.plane, {
+        x: 1480, z: 3180, altitudeFt: 2140, headingDeg: 38, speedKnots: 134,
+        throttle: 0.86, pitchDeg: 8, rollDeg: -27, verticalFpm: 820,
+        fuel: 63, hull: 88, boosting: true,
+      });
+      state.targets[0].done = true;
+      state.targets[1].done = true;
+      state.activeIndex = 2;
+      state.score = 2900;
+      state.combo = 3;
+      state.bestCombo = 4;
+      state.elapsed = 118;
+      showToast("RESCUE BEACON 3 — GUSTING CROSSWIND", 99);
+    },
+  };
+  (poses[shot] ?? poses[1])();
+  state.phase = "flying";
+}
+
+function drawStormRain(view) {
+  if (state.route.id !== "storm-rescue" || state.phase === "menu") return;
+  ctx.save();
+  ctx.strokeStyle = "rgba(205,232,255,0.5)";
+  ctx.lineWidth = 1.6;
+  ctx.lineCap = "round";
+  const t = state.elapsed * 620;
+  for (let i = 0; i < 130; i++) {
+    const x = ((i * 149.7 + t * 0.55) % (view.width + 160)) - 80;
+    const y = ((i * 211.3 + t) % (view.height + 90)) - 45;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(x - 13, y + 30);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
 const shotParam = new URLSearchParams(window.location.search).get("shot");
-game.rings = buildRoute(ROUTES[0], world);
-if (shotParam && ["1", "2", "3", "4"].includes(shotParam)) {
-  setupShotScene(Number(shotParam));
-} else {
-  toTitle();
+if (shotParam) poseForScreenshot(Number(shotParam));
+
+let lastTime = performance.now();
+let lastProjector = null;
+
+function frame(now) {
+  const dt = Math.min(0.05, (now - lastTime) / 1000);
+  lastTime = now;
+  const view = viewSize();
+
+  if (state.phase === "menu") {
+    // Slow dawn orbit behind the route board.
+    state.elapsed += dt;
+    state.plane.headingDeg = (state.elapsed * 4.5) % 360;
+    state.plane.altitudeFt = 1500 + Math.sin(state.elapsed * 0.4) * 120;
+    state.plane.rollDeg = Math.sin(state.elapsed * 0.5) * 14;
+    state.plane.pitchDeg = 3;
+    state.plane.speedKnots = 116;
+    state.plane.throttle = 0.68;
+  } else if (state.phase === "flying" && !state.shotMode) {
+    updateFlight(dt, lastProjector);
+  } else if (state.phase === "flying" && state.shotMode) {
+    state.elapsed += dt * 0.12;
+  }
+  updateParticles(dt);
+
+  lastProjector = drawScene(ctx, view, state);
+  drawStormRain(view);
+  drawCrates(lastProjector);
+  drawParticles(ctx, state.particles);
+  if (state.cameraMode === "cockpit" && state.phase !== "menu") {
+    drawCockpitFrame(ctx, view, state.plane, state.elapsed);
+  } else if (state.phase !== "menu") {
+    drawAircraftChase(ctx, view, state.plane, state.elapsed);
+  }
+
+  if (state.phase === "menu") {
+    drawMenu(ctx, view, state);
+  } else {
+    drawHud(ctx, view, state, lastProjector);
+    if (state.phase === "paused") drawPause(ctx, view);
+    if (state.phase === "complete" || state.phase === "down") drawDebrief(ctx, view, state);
+  }
+  requestAnimationFrame(frame);
 }
-bootNote.remove();
 requestAnimationFrame(frame);
+
+export { state, startRoute };

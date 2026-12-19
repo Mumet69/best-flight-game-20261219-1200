@@ -1,295 +1,144 @@
-// world.js — the Sundara archipelago: islands, volcano, lighthouse, runway,
-// storm cells, drifting clouds and the courier routes threaded through them.
-// Everything is generated from fixed seeds, so the map is the same for every
-// pilot and the minimap always matches the terrain outside the window.
-//
-// World axes: x grows east, y grows north, z is altitude in metres.
-// Heading 0 faces north and turns clockwise, like a real compass.
+// The Shattered Coast: deterministic islands, a volcano, a runway and targets.
+// Terrain height is a pure function, so collision and rendering always agree.
 
-import { makeRng, rngRange, TAU, DEG } from "./util.js";
+import { WORLD, routeById } from "./config.js";
 
-export const WORLD_RADIUS = 9500; // soft edge of the charted sea, metres
-
-// Hand-placed hero islands give the map recognisable landmarks; seeded
-// islets fill the gaps so no heading ever shows empty ocean for long.
-const HERO_ISLANDS = [
-  { name: "Sundara Main", x: 0, y: -2600, rx: 2100, ry: 1500, peak: 210, kind: "terraces", seed: 11 },
-  { name: "Kawah Api", x: -3300, y: 900, rx: 1500, ry: 1350, peak: 640, kind: "volcano", seed: 23 },
-  { name: "Terang Light", x: 3100, y: 1500, rx: 950, ry: 800, peak: 120, kind: "lighthouse", seed: 37 },
-  { name: "Padi Steps", x: 1500, y: 3600, rx: 1750, ry: 1200, peak: 260, kind: "terraces", seed: 41 },
-  { name: "Nelayan Bay", x: -1900, y: 4300, rx: 1400, ry: 1050, peak: 150, kind: "village", seed: 53 },
-  { name: "Karst Teeth", x: 4300, y: -1400, rx: 1200, ry: 1600, peak: 330, kind: "karst", seed: 67 },
-  { name: "Palm Atoll", x: -4600, y: -2400, rx: 1500, ry: 900, peak: 60, kind: "atoll", seed: 71 },
-  { name: "Dua Saudara", x: 600, y: 6400, rx: 1900, ry: 1100, peak: 300, kind: "village", seed: 83 },
+const ISLANDS = [
+  { x: 0, z: 900, radius: 1500, height: 150, seed: 3 },
+  { x: -2100, z: 2600, radius: 1150, height: 230, seed: 7 },
+  { x: 1900, z: 3000, radius: 1250, height: 190, seed: 11 },
+  { x: -900, z: 5200, radius: 1400, height: 300, seed: 17 },
+  { x: 2600, z: 5200, radius: 1500, height: 620, seed: 23 },
+  { x: 400, z: 7600, radius: 1700, height: 260, seed: 29 },
+  { x: -3200, z: 700, radius: 900, height: 120, seed: 31 },
+  { x: 3400, z: 900, radius: 950, height: 135, seed: 37 },
+  { x: -2600, z: 7600, radius: 1200, height: 210, seed: 41 },
+  { x: 3000, z: 8200, radius: 1300, height: 240, seed: 43 },
 ];
 
-function scatterIslets(rng, count) {
-  const islets = [];
-  let guard = 0;
-  while (islets.length < count && guard < count * 40) {
-    guard += 1;
-    const angle = rng() * TAU;
-    const dist = rngRange(rng, 1800, WORLD_RADIUS - 900);
-    const x = Math.sin(angle) * dist;
-    const y = Math.cos(angle) * dist;
-    const rx = rngRange(rng, 380, 950);
-    const ry = rx * rngRange(rng, 0.6, 1.05);
-    const crowded = [...HERO_ISLANDS, ...islets].some(
-      (other) => Math.hypot(other.x - x, other.y - y) < other.rx + rx + 650,
-    );
-    if (crowded) continue;
-    const kinds = ["terraces", "village", "karst", "atoll"];
-    islets.push({
-      name: "",
-      x, y, rx, ry,
-      peak: rngRange(rng, 55, 300),
-      kind: kinds[Math.floor(rng() * kinds.length)],
-      seed: 100 + islets.length * 7,
-    });
-  }
-  return islets;
+function smoothNoise(x, z, seed) {
+  const a = Math.sin(x * 0.0016 + seed * 1.7) * Math.cos(z * 0.0013 - seed);
+  const b = Math.sin((x + z) * 0.00055 + seed * 0.6);
+  const c = Math.sin(x * 0.006 + seed) * Math.cos(z * 0.005 - seed * 2.1);
+  return a * 0.55 + b * 0.3 + c * 0.15;
 }
 
-// The home runway sits on Sundara Main, pointing north so the courier
-// departs over the bay and returns over the terraces.
-export const RUNWAY = {
-  x: 0,
-  y: -2600,
-  heading: 0, // radians, north
-  length: 1150,
-  width: 64,
-  elevation: 24,
-  name: "Sundara Strip 36",
-};
-
-export function runwayEnds() {
-  const dx = Math.sin(RUNWAY.heading);
-  const dy = Math.cos(RUNWAY.heading);
-  const half = RUNWAY.length / 2;
-  return {
-    threshold: { x: RUNWAY.x - dx * half, y: RUNWAY.y - dy * half },
-    far: { x: RUNWAY.x + dx * half, y: RUNWAY.y + dy * half },
-    dx, dy,
-  };
-}
-
-// Terrain height under a point: a smooth island dome plus the volcano cone.
-// Used for collision, the terrain warning and ring placement.
-export function terrainHeightAt(world, x, y) {
-  let height = 0;
-  for (const island of world.islands) {
-    const nx = (x - island.x) / island.rx;
-    const ny = (y - island.y) / island.ry;
-    const d2 = nx * nx + ny * ny;
-    if (d2 >= 1) continue;
-    const dome = Math.pow(1 - d2, 1.35);
-    let h = island.peak * dome;
-    if (island.kind === "volcano") {
-      const crater = Math.max(0, 1 - Math.sqrt(d2) / 0.34);
-      h += island.peak * 0.55 * crater;
-    }
-    if (h > height) height = h;
+export function terrainHeightM(x, z) {
+  let height = -26;
+  for (const island of ISLANDS) {
+    const dx = x - island.x;
+    const dz = z - island.z;
+    const dist = Math.hypot(dx, dz);
+    if (dist > island.radius * 1.25) continue;
+    const falloff = Math.max(0, 1 - dist / island.radius);
+    const ridge = 0.72 + 0.28 * smoothNoise(x, z, island.seed);
+    height = Math.max(height, -18 + island.height * Math.pow(falloff, 1.55) * ridge);
   }
-  // Flatten the strip so the runway never floats or sinks into the dome.
-  const ends = runwayEnds();
-  const along = (x - RUNWAY.x) * ends.dx + (y - RUNWAY.y) * ends.dy;
-  const across = (x - RUNWAY.x) * ends.dy - (y - RUNWAY.y) * ends.dx;
-  if (Math.abs(along) < RUNWAY.length * 0.62 && Math.abs(across) < RUNWAY.width * 1.7) {
-    height = Math.min(height, RUNWAY.elevation);
+  // Flatten the home field so the runway sits on honest ground.
+  const fieldDist = Math.hypot(x * 1.5, z - 250);
+  if (fieldDist < 850) {
+    const blend = Math.min(1, Math.max(0, (fieldDist - 330) / 520));
+    height = height * blend + 6 * (1 - blend);
   }
   return height;
 }
 
-function makeCloudField(rng, count, altitudeLow, altitudeHigh, dark) {
+export function isOverRunway(x, z) {
+  const r = WORLD.runway;
+  return Math.abs(x - r.x) <= r.widthM / 2 && Math.abs(z - r.z) <= r.lengthM / 2;
+}
+
+export function surfaceNameAt(x, z) {
+  if (isOverRunway(x, z)) return "runway";
+  const h = terrainHeightM(x, z);
+  if (h <= 2) return "sea";
+  if (h < 16) return "beach";
+  return "land";
+}
+
+function ringCourse() {
+  return [
+    { x: 0, z: 350, altitudeFt: 1250 },
+    { x: -520, z: 1500, altitudeFt: 1420 },
+    { x: -1250, z: 2650, altitudeFt: 1650 },
+    { x: -350, z: 3850, altitudeFt: 1500 },
+    { x: 850, z: 4700, altitudeFt: 1780 },
+    { x: 1750, z: 5850, altitudeFt: 2050 },
+    { x: 900, z: 7050, altitudeFt: 1850 },
+    { x: -150, z: 8250, altitudeFt: 1600 },
+  ].map((p, i) => ({ ...p, id: i, kind: "ring", radiusM: 95, done: false }));
+}
+
+function cargoCourse() {
+  return [
+    { x: -350, z: 1200, altitudeFt: 0 },
+    { x: -1500, z: 2600, altitudeFt: 0 },
+    { x: 600, z: 3400, altitudeFt: 0 },
+    { x: 1850, z: 3050, altitudeFt: 0 },
+    { x: -700, z: 5400, altitudeFt: 0 },
+  ].map((p, i) => ({ ...p, id: i, kind: "cargo", radiusM: 170, done: false }));
+}
+
+function beaconCourse() {
+  return [
+    { x: 350, z: 900, altitudeFt: 1500 },
+    { x: 1500, z: 2400, altitudeFt: 1900 },
+    { x: 2350, z: 4300, altitudeFt: 2300 },
+    { x: 800, z: 6400, altitudeFt: 2000 },
+  ].map((p, i) => ({ ...p, id: i, kind: "beacon", radiusM: 260, done: false }));
+}
+
+export function buildTargets(routeId) {
+  const route = routeById(routeId);
+  if (route.goal === "rings") return ringCourse();
+  if (route.goal === "cargo") return cargoCourse();
+  if (route.goal === "beacons") return beaconCourse();
+  return [{ id: 0, kind: "runway", x: 0, z: 0, altitudeFt: 0, radiusM: 500, done: false }];
+}
+
+export function cloudField(count = 46) {
   const clouds = [];
-  for (let i = 0; i < count; i += 1) {
-    const angle = rng() * TAU;
-    const dist = Math.sqrt(rng()) * (WORLD_RADIUS - 400);
+  let seed = 1234567;
+  const next = () => {
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    return seed / 2147483648;
+  };
+  for (let i = 0; i < count; i++) {
     clouds.push({
-      x: Math.sin(angle) * dist,
-      y: Math.cos(angle) * dist,
-      z: rngRange(rng, altitudeLow, altitudeHigh),
-      radius: rngRange(rng, 260, 720),
-      puffs: 5 + Math.floor(rng() * 5),
-      seed: Math.floor(rng() * 100000),
-      dark: dark && rng() < 0.55,
-      drift: rngRange(rng, 2.5, 6),
+      x: -5200 + next() * 10400,
+      z: -1600 + next() * 11200,
+      altitudeFt: 2300 + next() * 1700,
+      widthM: 420 + next() * 760,
+      puff: 0.55 + next() * 0.7,
     });
   }
   return clouds;
 }
 
-function makeStormCells(rng, count) {
-  const cells = [];
-  for (let i = 0; i < count; i += 1) {
-    const angle = rng() * TAU;
-    const dist = rngRange(rng, 2400, 7200);
-    cells.push({
-      x: Math.sin(angle) * dist,
-      y: Math.cos(angle) * dist,
-      z: rngRange(rng, 620, 980),
-      radius: rngRange(rng, 620, 980),
-      seed: Math.floor(rng() * 100000),
-      flashSeed: rng() * 10,
-    });
-  }
-  return cells;
-}
-
-function makeBoats(rng, count) {
-  const boats = [];
-  for (let i = 0; i < count; i += 1) {
-    const angle = rng() * TAU;
-    const dist = rngRange(rng, 1200, 8000);
-    boats.push({
-      x: Math.sin(angle) * dist,
-      y: Math.cos(angle) * dist,
-      heading: rng() * TAU,
-      speed: rngRange(rng, 3, 7),
-      sail: rng() < 0.6,
-      hue: rng(),
-    });
-  }
-  return boats;
-}
-
-function makeBirdFlocks(rng, count) {
-  const flocks = [];
-  for (let i = 0; i < count; i += 1) {
-    const angle = rng() * TAU;
-    const dist = rngRange(rng, 900, 6500);
-    flocks.push({
-      x: Math.sin(angle) * dist,
-      y: Math.cos(angle) * dist,
-      z: rngRange(rng, 260, 720),
-      heading: rng() * TAU,
-      count: 5 + Math.floor(rng() * 6),
-      seed: rng() * 10,
-    });
-  }
-  return flocks;
-}
-
-export function buildWorld() {
-  const rng = makeRng(20261219);
-  const islands = [...HERO_ISLANDS, ...scatterIslets(rng, 15)];
-  return {
-    islands,
-    clouds: makeCloudField(rng, 90, 780, 1650, false),
-    lowClouds: makeCloudField(rng, 26, 430, 760, true),
-    storms: makeStormCells(rng, 5),
-    boats: makeBoats(rng, 26),
-    flocks: makeBirdFlocks(rng, 9),
+export function villageLights() {
+  const lights = [];
+  const towns = [
+    { x: -420, z: 1050 }, { x: 520, z: 1500 }, { x: -1750, z: 2500 },
+    { x: 1650, z: 2850 }, { x: -600, z: 5050 }, { x: 700, z: 7350 },
+  ];
+  let seed = 987654;
+  const next = () => {
+    seed = (seed * 48271) % 2147483647;
+    return seed / 2147483647;
   };
+  for (const town of towns) {
+    for (let i = 0; i < 26; i++) {
+      const x = town.x + (next() - 0.5) * 620;
+      const z = town.z + (next() - 0.5) * 620;
+      const h = terrainHeightM(x, z);
+      if (h > 8) lights.push({ x, z, heightM: h + 7, warm: next() });
+    }
+  }
+  return lights;
 }
 
-// ------------------------------------------------------------------ routes
-// A route is a chain of glowing courier rings ending in a runway landing.
-// Ring altitude and radius shrink as the route number grows, and later
-// routes thread closer to storm cells and the volcano.
-export const ROUTES = [
-  {
-    id: "dawn",
-    name: "Route 1 · Dawn Courier",
-    blurb: "Eight wide rings over calm water. Learn the little plane.",
-    sky: "golden",
-    rings: 8,
-    ringRadius: 95,
-    timeLimit: 300,
-    wind: 2,
-    stormDamage: 6,
-  },
-  {
-    id: "storm",
-    name: "Route 2 · Storm Post",
-    blurb: "Twelve rings, live storm cells and a crosswind on final.",
-    sky: "stormlight",
-    rings: 12,
-    ringRadius: 78,
-    timeLimit: 360,
-    wind: 6,
-    stormDamage: 11,
-  },
-  {
-    id: "night",
-    name: "Route 3 · Night Mail",
-    blurb: "Fourteen tight rings at dusk. Trust the instruments.",
-    sky: "dusk",
-    rings: 14,
-    ringRadius: 64,
-    timeLimit: 420,
-    wind: 4,
-    stormDamage: 9,
-  },
+export const LANDMARKS = [
+  { name: "Kestrel Light", x: WORLD.lighthouse.x, z: WORLD.lighthouse.z, kind: "lighthouse" },
+  { name: "Mount Vesper", x: WORLD.volcano.x, z: WORLD.volcano.z, kind: "volcano" },
+  { name: "Home Field", x: 0, z: 0, kind: "runway" },
 ];
-
-// Lay a route as a scenic loop: out past the lighthouse, around the volcano,
-// over the terraces and home. Waypoints are authored, then jittered by seed
-// so each route still feels hand-flown rather than plotted.
-const ROUTE_WAYPOINTS = [
-  [0, -900], [1500, 100], [2950, 1250], [2100, 2900], [900, 4300],
-  [-900, 5000], [-2300, 3300], [-3150, 1300], [-2600, -600], [-1300, -1700],
-  [400, 900], [2400, 4300], [-600, 6400], [-3600, 2600],
-];
-
-export function buildRoute(route, world) {
-  const rng = makeRng(9000 + route.rings * 131);
-  const rings = [];
-  for (let i = 0; i < route.rings; i += 1) {
-    const wp = ROUTE_WAYPOINTS[i % ROUTE_WAYPOINTS.length];
-    const lap = Math.floor(i / ROUTE_WAYPOINTS.length);
-    const x = wp[0] + rngRange(rng, -260, 260) + lap * 420;
-    const y = wp[1] + rngRange(rng, -260, 260) - lap * 300;
-    const ground = terrainHeightAt(world, x, y);
-    const z = Math.max(ground + 300, rngRange(rng, 430, 980));
-    rings.push({
-      x, y, z,
-      radius: route.ringRadius * rngRange(rng, 0.92, 1.08),
-      index: i,
-      taken: false,
-      // Parcels hover just off some rings: a risk/reward detour for points.
-      parcel: i % 3 === 1
-        ? { x: x + rngRange(rng, -320, 320), y: y + rngRange(rng, -320, 320), z: z + rngRange(rng, -90, 130), taken: false }
-        : null,
-    });
-  }
-  // Face each ring along the line to the next one so threading it feels natural.
-  for (let i = 0; i < rings.length; i += 1) {
-    const next = rings[i + 1] || { x: RUNWAY.x, y: RUNWAY.y - 1600 };
-    rings[i].heading = Math.atan2(next.x - rings[i].x, next.y - rings[i].y);
-  }
-  return rings;
-}
-
-export function skyPalette(skyName) {
-  // One palette per route mood; terrain and HUD read the same colours so the
-  // whole frame agrees about what time of day it is.
-  if (skyName === "dusk") {
-    return {
-      name: "dusk",
-      zenith: "#1d2450", mid: "#4b3a6e", horizon: "#e2703a", glow: "#ffb36b",
-      seaFar: "#2c3a63", seaNear: "#16213f", glitter: "#ffc98a",
-      landFar: "#3d4a63", land: "#2e5d46", landDark: "#1e4030", sand: "#c9a06b",
-      cloud: "#8d7fa8", cloudShade: "#57496e", sunAzimuth: 268 * DEG, sunHeight: 0.06,
-      ambient: 0.62,
-    };
-  }
-  if (skyName === "stormlight") {
-    return {
-      name: "stormlight",
-      zenith: "#33415e", mid: "#6d7d94", horizon: "#e8c39a", glow: "#ffe3ae",
-      seaFar: "#49617c", seaNear: "#24384f", glitter: "#ffe9bd",
-      landFar: "#5d7168", land: "#3d7350", landDark: "#2a5238", sand: "#d9b57e",
-      cloud: "#c7ccd4", cloudShade: "#6b7686", sunAzimuth: 238 * DEG, sunHeight: 0.2,
-      ambient: 0.85,
-    };
-  }
-  return {
-    name: "golden",
-    zenith: "#2e5f9e", mid: "#7fb0d8", horizon: "#ffd9a0", glow: "#fff0c0",
-    seaFar: "#3f7fae", seaNear: "#1d4e74", glitter: "#ffe9a8",
-    landFar: "#7d9b7a", land: "#3f8a4f", landDark: "#27613a", sand: "#f2d492",
-    cloud: "#fff6e8", cloudShade: "#d9b8a6", sunAzimuth: 252 * DEG, sunHeight: 0.16,
-    ambient: 1,
-  };
-}

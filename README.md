@@ -1,69 +1,84 @@
-# Sundara Wings — Archipelago Ring Courier
+# Aurora Skimmer — Dawn Patrol over the Shattered Coast
 
 [![make.fun](https://make.fun/badge/best-flight-game-20261219-1200.svg)](https://make.fun/c/best-flight-game-20261219-1200)
 [![rank](https://make.fun/badge/best-flight-game-20261219-1200/Mumet69/best-flight-game-20261219-1200/rank.svg)](https://make.fun/c/best-flight-game-20261219-1200)
 [![reward](https://make.fun/badge/best-flight-game-20261219-1200/Mumet69/best-flight-game-20261219-1200/reward.svg)](https://make.fun/c/best-flight-game-20261219-1200)
 
-You are the mail pilot of the Sundara archipelago. Thread your little
-cream-and-vermilion taildragger through glowing courier rings strung over
-rice terraces, a smoking volcano, a lighthouse and fishing villages; grab
-parachute parcels for bonus points; skirt live storm cells; then bring her
-home and land on Sundara Strip 36 before the clock runs out.
+A complete, original flight game that runs offline in a desktop browser from
+its own static files. You fly the **KS-7 Aurora Skimmer**, a little twin-engine
+courier plane, over the Shattered Coast at dawn — aurora ribbons overhead,
+village lights below, a lighthouse sweeping the sea, and Mount Vesper smoking
+on the horizon.
 
-## How to play
+![Aurora Skimmer threading the dawn rings](screenshots/01-ring-run-dawn.jpg)
 
-Open `game/index.html` in a desktop browser (or serve the `game/` folder
-with any static server). Pick a route on the title screen and take off.
+## Four sorties, four different kinds of flying
 
-| Control | Action |
-| --- | --- |
-| `A` / `D` or `←` / `→` | Bank left / right (banking is what turns the plane) |
-| `W` / `S` or `↑` / `↓` | Climb / descend |
-| `Shift` / `Ctrl` | Throttle up / down |
-| `Space` | Boost |
-| Hold mouse + move | Steer like a yoke |
-| `C` | Chase / cockpit camera |
-| `P` | Pause |
-| `M` | Mute |
-| `R` | Restart route |
-| `1`–`3`, `Enter` | Choose route, take off |
+| Route | The job | The decision it forces |
+| --- | --- | --- |
+| **1 · Dawn Ring Run** | Thread 8 glowing aurora rings | Bank early, manage energy, chase the combo |
+| **2 · Cargo Coast** | Drop 5 supply crates onto island beacons | Fly low and slow; lead the drop, mind the drift |
+| **3 · Storm Rescue** | Reach 4 rescue beacons in gusting crosswinds and rain | Crab into the wind, protect the hull |
+| **4 · Final Approach** | One runway, one crosswind, one clean landing | Gear, flaps, flare — or go around |
 
-## The three routes
+Every sortie ends the same honest way: bring her home to **Home Field**.
+Landing with fuel and hull to spare pays a bonus; arriving as a fireball does
+not. Scores are graded S/A/B/C/D on the debrief board.
 
-1. **Dawn Courier** — eight wide rings over calm golden-hour water.
-2. **Storm Post** — twelve rings, live storm cells and a crosswind.
-3. **Night Mail** — fourteen tight rings at dusk; trust the instruments.
+![Cockpit final approach, instruments lit](screenshots/02-cockpit-final-approach.jpg)
 
-Threading a ring pays more the closer to dead centre you pass, and quick
-rings build a combo multiplier up to ×8. Parcels are worth a detour, storm
-skims pay a near-miss bonus, and the final landing is judged on alignment,
-sink rate and speed — with hull and time bonuses on top. Stall too slow,
-hit terrain, cook the hull in a storm or run out of light and the mail
-does not get through.
+## Flying her
 
-## What's inside
+- **W / S** throttle · **A D / ← →** bank and turn · **↑ ↓** pitch
+- **Mouse** gentle steering · **SHIFT** boost (burns fuel fast)
+- **SPACE** drop cargo · **G** gear · **F** flaps (up / takeoff / landing)
+- **C** chase ⇄ cockpit camera · **P** pause · **R** restart · **M** mute
+- **1–4** pick a route · **ENTER** take off · **ESC** route board
 
-- A hand-drawn pseudo-3D archipelago on one canvas: layered islands with
-  rice terraces and flooded paddies, a volcano with a drifting smoke
-  column and lava threads at dusk, a lighthouse with a rotating beam,
-  villages whose windows light up, karst teeth, an atoll lagoon, boats,
-  bird flocks, drifting clouds and sun glitter on the sea.
-- A detailed chase-view aircraft — spinning prop disc, glass canopy with
-  pilot and scarf, wing struts, spatted wheels, blinking nav lights,
-  contrails, exhaust and damage soot — plus a cockpit camera with a lit
-  instrument panel.
-- A full HUD: compass tape with numeric heading, airspeed and altitude
-  tapes, vertical speed, artificial horizon, throttle and hull bars, wind
-  readout, mission card with ring pips / score / combo / clock, a chart
-  minimap with the route line, target guide arrow and warning banners.
-- Procedural WebAudio sound: radial engine, slipstream wind, ring chimes
-  that climb with your combo, parcel pops, thunder, stall warnings and a
-  victory fanfare. No audio files.
-- Source split by job under `game/src/`: `world.js` (archipelago and
-  routes), `terrain.js` (camera and landscape painting), `aircraft.js`,
-  `hud.js`, `missions.js` (scoring and landing rules), `particles.js`,
-  `audio.js`, `input.js`, `util.js`, orchestrated by `main.js`.
+The flight model trades throttle, pitch and bank against each other: climb
+steeply and she bleeds speed toward the stall; dive and the wind rush builds.
+Fuel, hull damage, crosswind gusts and a combo timer turn every sortie into a
+chain of small decisions.
 
-Static files only — no network, no external assets, no libraries.
-`main.ts` (Node 22) copies `game/` and `screenshots/` to the output
-directory and writes `dossier.json` via the kit's `buildDossier`.
+## What's on the panel
+
+A full glass-and-brass cockpit: compass tape with heading bug, airspeed and
+altitude tapes, artificial horizon, throttle and vertical-speed gauges, fuel
+and hull meters, GEAR / FLAP / BOOST / STALL lamps, a moving map of the
+Shattered Coast, mission card with objective pips, and a target diamond that
+calls the turn when the next objective is off your nose.
+
+![Cargo drop over the island beacons](screenshots/03-cargo-coast-drop.jpg)
+
+## The world
+
+Deterministic procedural terrain — ten islands, beaches, ridges, a flattened
+home field with a lit runway, threshold keys, approach lights and PAPI-style
+edge lighting — under a dawn sky with aurora, fading stars, a sunrise fixed to
+the east, drifting cloud puffs, hot-air balloons and birds. Engine hum, wind
+rush and mission chimes are synthesised live with WebAudio; there are no
+asset files at all.
+
+![Storm rescue in gusting rain](screenshots/04-storm-rescue-gusts.jpg)
+
+## Run it
+
+Serve the `game/` folder with any static file server and open it in desktop
+Chrome, or open `game/index.html` through a local server. No network request,
+no build step, no dependencies.
+
+## Structure
+
+- `game/src/config.js` — routes, scoring and flight constants
+- `game/src/world.js` — Shattered Coast terrain, targets, clouds, landmarks
+- `game/src/aircraft.js` — the Skimmer's flight model
+- `game/src/render.js` — sky, terrain, runway, rings and the aircraft
+- `game/src/hud.js` — tapes, gauges, moving map, menu and debrief
+- `game/src/input.js` — keyboard and mouse controls
+- `game/src/audio.js` — procedural engine, wind and chimes
+- `game/src/main.js` — game loop and mission logic
+- `main.ts` — hands the game in: copies `game/` + `screenshots/` and writes
+  the dossier with the kit's vendor library
+
+Built for the [make.fun best flight game bounty](https://make.fun/c/best-flight-game-20261219-1200).
+MIT licensed.

@@ -1,16 +1,20 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sundara Wings — Archipelago Ring Courier</title>
-<link rel="stylesheet" href="css/style.css">
+<title>Aurora Skimmer — Dawn Patrol over the Shattered Coast</title>
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #10182e; }
+  #sky-canvas { display: block; width: 100vw; height: 100vh; cursor: crosshair; }
+  #fallback-note { position: fixed; inset: auto 12px 12px 12px; color: #ffe9c4;
+    font: 14px/1.4 system-ui, sans-serif; text-align: center; pointer-events: none; }
+</style>
 </head>
 <body>
-<main id="stage">
-  <canvas id="sky-canvas" width="1280" height="720"></canvas>
-  <div id="boot-note">Sundara Wings is loading the archipelago…</div>
-</main>
+<canvas id="sky-canvas" width="1280" height="720" aria-label="Aurora Skimmer flight game"></canvas>
+<div id="fallback-note"></div>
 <script type="module" src="src/main.js"></script>
 </body>
 </html>
